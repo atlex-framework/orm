@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.3
+
+### Patch Changes
+
+- c02713a: Run each migration in one transaction with its tracking row, so a migration that fails halfway leaves no schema changes (PostgreSQL and SQLite). Export `withinTransaction = false` from a migration for statements that cannot run in a transaction, such as `CREATE INDEX CONCURRENTLY`.
+
 ## 0.2.2
 
 ### Patch Changes

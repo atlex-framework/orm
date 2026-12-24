@@ -2,7 +2,8 @@
  * MigrationRunner for `@atlex/orm`.
  *
  * Discovers migration files, tracks state in the `migrations` table (common convention), and runs
- * migrations in batches with transactional safety.
+ * migrations in batches. Each migration and its tracking row commit or roll back together, except on
+ * MySQL (DDL commits implicitly) and for modules exporting `withinTransaction = false`.
  */
 
 import fs from 'node:fs/promises'
@@ -21,6 +22,13 @@ export interface MigrationContext {
 export interface MigrationModule {
   up: (ctx: MigrationContext) => Promise<void> | void
   down: (ctx: MigrationContext) => Promise<void> | void
+  /**
+   * Set to `false` to run this migration outside a transaction, for statements that refuse one
+   * (`CREATE INDEX CONCURRENTLY`). A failure then leaves completed statements in place.
+   *
+   * @default true
+   */
+  withinTransaction?: boolean
 }
 
 export interface MigrationStatusRow {
@@ -207,24 +215,27 @@ export class MigrationRunner {
     direction: 'up' | 'down',
     batch: number,
   ): Promise<void> {
-    const knex = this.conn._knex()
-    const fullPath = file.fullPath
-    const name = file.name
+    const { fullPath, name } = file
 
     try {
-      await knex.transaction(async (trx) => {
-        const mod = await this.importMigration(fullPath, name)
-        const ctx: MigrationContext = { connection: this.conn }
-        await Promise.resolve(mod[direction](ctx))
-
+      const mod = await this.importMigration(fullPath, name)
+      const run = async (): Promise<void> => {
+        await Promise.resolve(mod[direction]({ connection: this.conn }))
+        const table = this.conn._knex()(this.migrationsTable)
         await (direction === 'up'
-          ? trx(this.migrationsTable).insert({ migration: name, batch })
-          : trx(this.migrationsTable).where({ migration: name }).delete())
-      })
+          ? table.insert({ migration: name, batch })
+          : table.where({ migration: name }).delete())
+      }
+      await (this.usesTransaction(mod) ? this.conn._runInTransaction(run) : run())
     } catch (e) {
       const err = e instanceof Error ? e : new Error('Unknown migration error')
       throw new Error(`Migration failed in [${name}]: ${err.message}`)
     }
+  }
+
+  /** MySQL commits on every DDL statement, which would also break nested savepoints. */
+  private usesTransaction(mod: MigrationModule): boolean {
+    return mod.withinTransaction !== false && this.conn.driver !== 'mysql2'
   }
 
   private async importMigration(fullPath: string, name: string): Promise<MigrationModule> {
@@ -232,7 +243,7 @@ export class MigrationRunner {
     const mod = (await import(url)) as unknown
     if (!isMigrationModule(mod)) {
       throw new Error(
-        `Invalid migration module "${name}". Expected named exports { up, down } with function signatures (ctx) => void|Promise<void>.`,
+        `Invalid migration module "${name}". Expected named exports { up, down } with function signatures (ctx) => void|Promise<void>, and an optional boolean withinTransaction.`,
       )
     }
     return mod
@@ -326,7 +337,11 @@ function migrationKey(fileName: string): string {
 function isMigrationModule(value: unknown): value is MigrationModule {
   if (typeof value !== 'object' || value === null) return false
   const v = value as Record<string, unknown>
-  return typeof v.up === 'function' && typeof v.down === 'function'
+  return (
+    typeof v.up === 'function' &&
+    typeof v.down === 'function' &&
+    (v.withinTransaction === undefined || typeof v.withinTransaction === 'boolean')
+  )
 }
 
 async function walk(dir: string): Promise<string[]> {

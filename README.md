@@ -758,6 +758,31 @@ await Schema.table('users', (table: Blueprint) => {
 await Schema.dropIfExists('users')
 ```
 
+### Transactions
+
+On PostgreSQL and SQLite, each migration runs in one transaction together with its row in the `migrations` table. If `up()` or `down()` throws, all of its changes are rolled back. This covers `Schema`, `db()`, models and `ctx.connection`.
+
+Some statements, such as `CREATE INDEX CONCURRENTLY`, cannot run in a transaction. Put them in their own migration and opt out:
+
+```ts
+import type { MigrationContext } from '@atlex/orm'
+
+export const withinTransaction = false
+
+export async function up(ctx: MigrationContext): Promise<void> {
+  await ctx.connection._knex().raw('CREATE INDEX CONCURRENTLY users_email_idx ON users (email)')
+}
+
+export async function down(ctx: MigrationContext): Promise<void> {
+  await ctx.connection._knex().raw('DROP INDEX CONCURRENTLY IF EXISTS users_email_idx')
+}
+```
+
+- Without a transaction, a failure leaves the completed statements in place.
+- MySQL commits after every DDL statement, so migrations there are never atomic.
+- On PostgreSQL, a failed statement aborts the whole transaction even if you catch the error. To continue after an expected error, run that statement inside `ctx.connection._knex().transaction(...)`, or use `IF EXISTS` / `IF NOT EXISTS`.
+- On SQLite, foreign keys are not enforced while a migration runs, so `ON DELETE CASCADE` does not fire. Violations are checked before commit.
+
 ### Column Types
 
 ```typescript

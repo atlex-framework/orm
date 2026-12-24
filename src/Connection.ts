@@ -5,6 +5,8 @@
  * lifecycle helpers (ping/close). Knex is an internal implementation detail.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
+
 import knex from 'knex'
 import type { Knex } from 'knex'
 
@@ -121,6 +123,24 @@ function validateConfig(config: DatabaseConfig): void {
     assertFinitePositiveInteger(config.pool.acquireTimeoutMillis, 'pool.acquireTimeoutMillis')
   }
 }
+
+interface TransactionScope {
+  connection: Connection
+  trx: Knex.Transaction
+}
+
+/**
+ * Knex rebuilds a SQLite table for most ALTERs (copy, drop, rename). With foreign keys enforced, the
+ * drop cascades into child tables, and the pragma cannot change once a transaction is open. So turn
+ * enforcement off for the transaction; Knex restores it and fails the commit on any violation.
+ * The option is missing from Knex's typings.
+ */
+const sqliteTransactionConfig: Knex.TransactionConfig & { enforceForeignCheck: boolean } = {
+  enforceForeignCheck: false,
+}
+
+/** Transaction that queries of the current async call chain must join (see `_runInTransaction`). */
+const transactionScope = new AsyncLocalStorage<TransactionScope>()
 
 export class Connection {
   private static _default: Connection | null = null
@@ -267,12 +287,33 @@ export class Connection {
    * const knex = conn.getKnex() as any // not recommended; prefer QueryBuilder
    */
   public getKnex(): unknown {
-    return this.knexInstance
+    return this._knex()
   }
 
-  /** @internal */
+  /**
+   * @internal Knex instance to query with: the open transaction inside {@link _runInTransaction},
+   * the pooled instance otherwise.
+   *
+   * @returns The Knex instance or transaction.
+   */
   public _knex(): Knex {
-    return this.knexInstance
+    const scope = transactionScope.getStore()
+    return scope?.connection === this ? scope.trx : this.knexInstance
+  }
+
+  /**
+   * @internal Run a callback in a transaction that every query on this connection joins, however the
+   * callback reaches it (`Schema`, `db()`, models, `ConnectionRegistry`, `_knex()`).
+   *
+   * @param callback - Work to run; a rejection rolls everything back.
+   * @returns The callback result.
+   * @throws Whatever the callback or the commit throws.
+   */
+  public async _runInTransaction<TResult>(callback: () => Promise<TResult>): Promise<TResult> {
+    return await this._knex().transaction(
+      async (trx) => await transactionScope.run({ connection: this, trx }, callback),
+      this.driverName === 'better-sqlite3' ? sqliteTransactionConfig : undefined,
+    )
   }
 
   /**
@@ -284,7 +325,7 @@ export class Connection {
    */
   public async ping(): Promise<boolean> {
     try {
-      await this.knexInstance.raw('select 1')
+      await this._knex().raw('select 1')
       return true
     } catch {
       return false

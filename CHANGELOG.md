@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.4
+
+### Patch Changes
+
+- 2175b13: fix(cache): rate-limit windows expire and `availableIn()` returns the real remaining time.
+
+  `RateLimiter.hit()` used to raise its counter with no expiry, so a limit reset only when the process restarted (memory store) or never (Redis, file), and `availableIn()` always returned 0. The first hit of a window now creates the counter together with its expiry, and the `:timer` key holds the reset time. `CacheStore.increment()` takes an optional `ttl` (applied only to a key without expiry), and the memory and file stores no longer drop an existing expiry on increment or decrement. Counters left by older versions get an expiry on their next hit. The other packages are released in step, with no functional changes.
+
 ## 0.2.3
 
 ### Patch Changes
